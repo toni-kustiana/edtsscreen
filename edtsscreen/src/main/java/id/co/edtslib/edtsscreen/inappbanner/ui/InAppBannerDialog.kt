@@ -6,7 +6,13 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.transition.ChangeBounds
+import android.transition.Fade
+import android.transition.TransitionManager
+import android.transition.TransitionSet
+import android.view.ViewTreeObserver
 import android.view.WindowManager
+import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import android.view.LayoutInflater
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -151,11 +157,25 @@ open class InAppBannerDialog(private val fragmentActivity: FragmentActivity,
             click(banner)
         }
 
-        binding.root.post {
-            val lpShimmer = binding.shimmerFrameLayout.layoutParams as FrameLayout.LayoutParams
-            lpShimmer.height = (binding.shimmerFrameLayout.width * 1.14).toInt()
-            binding.shimmerFrameLayout.layoutParams = lpShimmer
+        // Size the shimmer before the first frame is drawn so the card doesn't
+        // appear collapsed and then jump to its placeholder height.
+        binding.root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val width = binding.shimmerFrameLayout.width
+                if (width <= 0) return true
+                binding.root.viewTreeObserver.removeOnPreDrawListener(this)
 
+                val lpShimmer = binding.shimmerFrameLayout.layoutParams as FrameLayout.LayoutParams
+                val targetHeight = (width * 1.14).toInt()
+                if (lpShimmer.height == targetHeight) return true
+                lpShimmer.height = targetHeight
+                binding.shimmerFrameLayout.layoutParams = lpShimmer
+                // skip this frame; the next one is drawn with the correct size
+                return false
+            }
+        })
+
+        binding.root.post {
             if (! fragmentActivity.isDestroyed) {
                 try {
                     Glide.
@@ -184,8 +204,22 @@ open class InAppBannerDialog(private val fragmentActivity: FragmentActivity,
                                     val w = resource.intrinsicWidth
                                     val h = resource.intrinsicHeight
 
+                                    // Animate card height from placeholder to image ratio and
+                                    // crossfade shimmer -> image instead of an abrupt swap.
+                                    TransitionManager.beginDelayedTransition(
+                                        binding.clDialog,
+                                        TransitionSet()
+                                            .setOrdering(TransitionSet.ORDERING_TOGETHER)
+                                            .addTransition(ChangeBounds())
+                                            .addTransition(Fade())
+                                            .setDuration(250)
+                                            .setInterpolator(FastOutSlowInInterpolator())
+                                    )
+
                                     val lp = binding.imageView.layoutParams as FrameLayout.LayoutParams
-                                    lp.height = binding.imageView.width * h / w
+                                    lp.height = if (w > 0 && h > 0) binding.imageView.width * h / w
+                                        else FrameLayout.LayoutParams.WRAP_CONTENT
+                                    binding.imageView.layoutParams = lp
 
                                     binding.imageView.setImageDrawable(resource)
                                     binding.shimmerFrameLayout.isVisible = false
