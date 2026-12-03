@@ -6,17 +6,12 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
-import android.transition.ChangeBounds
-import android.transition.Fade
-import android.transition.TransitionManager
-import android.transition.TransitionSet
 import android.view.ViewTreeObserver
 import android.view.WindowManager
-import androidx.interpolator.view.animation.FastOutSlowInInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.LayoutInflater
 import android.widget.FrameLayout
 import android.widget.Toast
-import androidx.core.view.isVisible
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -122,24 +117,59 @@ open class InAppBannerDialog(private val fragmentActivity: FragmentActivity,
             return
         }
 
-        if (popup == null) {
-            popup = try {
-                Popup.showFullScreen(
-                    view = binding.root,
-                    dismissible = dismissible
-                )
-            } catch (_: WindowManager.BadTokenException) {
-                dialog = null
-                null
-            }
-            popup?.setOnDismissListener {
-                inAppBannerUseCase.show(banner)
-                popup = null
-                dialog = null
-            }
-        }
+        // Load the image first; the popup is only shown once the image is ready so
+        // the user never sees an empty placeholder card.
+        try {
+            Glide.
+            with(fragmentActivity).
+            load(banner.image).
+            listener(object : RequestListener<Drawable> {
+                override fun onLoadFailed(
+                    e: GlideException?,
+                    model: Any?,
+                    target: Target<Drawable>?,
+                    isFirstResource: Boolean
+                ): Boolean {
+                    fragmentActivity.runOnUiThread {
+                        if (popup == null) {
+                            dialog = null
+                        }
+                        else {
+                            close()
+                        }
+                    }
+                    return true
+                }
 
-        if (popup == null) {
+                override fun onResourceReady(
+                    resource: Drawable?,
+                    model: Any?,
+                    target: Target<Drawable>?,
+                    dataSource: DataSource?,
+                    isFirstResource: Boolean
+                ): Boolean {
+                    // submit() delivers callbacks off the main thread
+                    fragmentActivity.runOnUiThread {
+                        if (resource == null) {
+                            dialog = null
+                        }
+                        else {
+                            showPopup(banner, resource)
+                        }
+                    }
+                    return true
+                }
+
+            }).submit()
+        }
+        catch (_: Exception) {
+            dialog = null
+        }
+    }
+
+    private fun showPopup(banner: InAppBannerData, resource: Drawable) {
+        if (!canShowPopup()) {
+            dialog = null
             return
         }
 
@@ -157,109 +187,84 @@ open class InAppBannerDialog(private val fragmentActivity: FragmentActivity,
             click(banner)
         }
 
-        // Size the shimmer before the first frame is drawn so the card doesn't
-        // appear collapsed and then jump to its placeholder height.
+        binding.imageView.setImageDrawable(resource)
+
+        // Start hidden & small; grow from the center once the card is measured.
+        binding.cardView.alpha = 0f
+        binding.cardView.scaleX = START_SCALE
+        binding.cardView.scaleY = START_SCALE
+
+        val w = resource.intrinsicWidth
+        val h = resource.intrinsicHeight
+
         binding.root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
-                val width = binding.shimmerFrameLayout.width
+                val width = binding.imageView.width
                 if (width <= 0) return true
                 binding.root.viewTreeObserver.removeOnPreDrawListener(this)
 
-                val lpShimmer = binding.shimmerFrameLayout.layoutParams as FrameLayout.LayoutParams
-                val targetHeight = (width * 1.14).toInt()
-                if (lpShimmer.height == targetHeight) return true
-                lpShimmer.height = targetHeight
-                binding.shimmerFrameLayout.layoutParams = lpShimmer
-                // skip this frame; the next one is drawn with the correct size
-                return false
+                // Match the card height to the image ratio before the first frame.
+                if (w > 0 && h > 0) {
+                    val lp = binding.imageView.layoutParams as FrameLayout.LayoutParams
+                    val targetHeight = width * h / w
+                    if (lp.height != targetHeight) {
+                        lp.height = targetHeight
+                        binding.imageView.layoutParams = lp
+                    }
+                }
+
+                binding.cardView.pivotX = binding.cardView.width / 2f
+                binding.cardView.pivotY = binding.cardView.height / 2f
+                binding.cardView.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(ANIMATION_DURATION)
+                    .setInterpolator(OvershootInterpolator(1f))
+                    .start()
+
+                updateCloseButtonColor()
+                return true
             }
         })
 
-        binding.root.post {
-            if (! fragmentActivity.isDestroyed) {
-                try {
-                    Glide.
-                    with(fragmentActivity).
-                    load(banner.image).
-                    listener(object : RequestListener<Drawable> {
-                        override fun onLoadFailed(
-                            e: GlideException?,
-                            model: Any?,
-                            target: Target<Drawable>?,
-                            isFirstResource: Boolean
-                        ): Boolean {
-                            close()
-                            return true
-                        }
-
-                        override fun onResourceReady(
-                            resource: Drawable?,
-                            model: Any?,
-                            target: Target<Drawable>?,
-                            dataSource: DataSource?,
-                            isFirstResource: Boolean
-                        ): Boolean {
-                            binding.imageView.post {
-                                if (resource != null) {
-                                    val w = resource.intrinsicWidth
-                                    val h = resource.intrinsicHeight
-
-                                    // Animate card height from placeholder to image ratio and
-                                    // crossfade shimmer -> image instead of an abrupt swap.
-                                    TransitionManager.beginDelayedTransition(
-                                        binding.clDialog,
-                                        TransitionSet()
-                                            .setOrdering(TransitionSet.ORDERING_TOGETHER)
-                                            .addTransition(ChangeBounds())
-                                            .addTransition(Fade())
-                                            .setDuration(250)
-                                            .setInterpolator(FastOutSlowInInterpolator())
-                                    )
-
-                                    val lp = binding.imageView.layoutParams as FrameLayout.LayoutParams
-                                    lp.height = if (w > 0 && h > 0) binding.imageView.width * h / w
-                                        else FrameLayout.LayoutParams.WRAP_CONTENT
-                                    binding.imageView.layoutParams = lp
-
-                                    binding.imageView.setImageDrawable(resource)
-                                    binding.shimmerFrameLayout.isVisible = false
-
-                                    binding.imageView.post {
-                                        if (binding.imageView.drawable is BitmapDrawable) {
-                                            val rect = Rect()
-                                            binding.ivClose.getLocalVisibleRect(rect)
-
-                                            val bitmapDrawable = binding.imageView.drawable as BitmapDrawable
-                                            if (! bitmapDrawable.bitmap.isRecycled) {
-                                                val pixel =
-                                                    bitmapDrawable.bitmap[rect.left, rect.top]
-
-                                                val r = Color.red(pixel)
-                                                val g = Color.green(pixel)
-                                                val b = Color.blue(pixel)
-
-                                                binding.ivClose.isActivated =
-                                                    r > 0xAA && g > 0xAA && b > 0xAA
-                                            }
-                                        }
-                                    }
-                                    delegate?.onShown(banner)
-                                }
-                                else {
-                                    close()
-                                }
-                            }
-
-                            return true
-                        }
-
-                    }).submit()
-                }
-                catch (_: Exception) {
-
-                }
+        if (popup == null) {
+            popup = try {
+                Popup.showFullScreen(
+                    view = binding.root,
+                    dismissible = dismissible
+                )
+            } catch (_: WindowManager.BadTokenException) {
+                dialog = null
+                null
+            }
+            popup?.setOnDismissListener {
+                inAppBannerUseCase.show(banner)
+                popup = null
+                dialog = null
             }
         }
+
+        if (popup != null) {
+            delegate?.onShown(banner)
+        }
+    }
+
+    private fun updateCloseButtonColor() {
+        val bitmapDrawable = binding.imageView.drawable as? BitmapDrawable ?: return
+        if (bitmapDrawable.bitmap.isRecycled) return
+
+        val rect = Rect()
+        binding.ivClose.getLocalVisibleRect(rect)
+        val bitmap = bitmapDrawable.bitmap
+        if (rect.left !in 0 until bitmap.width || rect.top !in 0 until bitmap.height) return
+
+        val pixel = bitmap[rect.left, rect.top]
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+
+        binding.ivClose.isActivated = r > 0xAA && g > 0xAA && b > 0xAA
     }
 
     private fun canShowPopup(): Boolean {
@@ -300,6 +305,9 @@ open class InAppBannerDialog(private val fragmentActivity: FragmentActivity,
     }
 
     companion object {
+        private const val START_SCALE = 0.8f
+        private const val ANIMATION_DURATION = 300L
+
         var dialog: InAppBannerDialog? = null
         fun show(fragmentActivity: FragmentActivity,
                  flowData: Flow<Result<InAppBannerData?>>,
